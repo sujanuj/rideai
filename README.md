@@ -2,7 +2,9 @@
 
 A real-time ride-hailing platform (rider + driver apps) with an **AI Trip Assistant** that analyzes every completed trip and tells the rider what happened and how the next one could go better.
 
-**Stack:** Next.js 16 · Spring Boot 3.5 (Java 21) · PostgreSQL + PostGIS · Redis (GEO) · Kafka · WebSocket (STOMP) · Claude API · Docker · GitHub Actions · Sentry · k6
+**Stack:** Next.js 16 · Spring Boot 3.5 (Java 21) · PostgreSQL + PostGIS · Redis (GEO) · Kafka · WebSocket (STOMP) · Claude API · Docker · GitHub Actions · AWS EC2 · Caddy · Sentry · k6
+
+**Live demo:** https://rideai-sujanuj.duckdns.org (the server is stopped when not in use to save credits, so it may be offline)
 
 ## What it does
 
@@ -121,7 +123,7 @@ All endpoints except register/login need `Authorization: Bearer <token>`. Errors
 | GET | `/api/drivers/me`, `/api/drivers/me/offer` | driver | Profile, open offer |
 | GET | `/api/drivers/nearby?lat=&lng=` | any | Anonymous positions of free cars |
 
-**WebSocket** (`ws://localhost:8080/ws`, STOMP, header `Authorization: Bearer <token>`):
+**WebSocket** (`ws://localhost:8080/ws` locally, `wss://<host>/ws` behind Caddy in production; STOMP, header `Authorization: Bearer <token>`):
 
 | Destination | Direction | Payload |
 | --- | --- | --- |
@@ -139,6 +141,52 @@ cd frontend && npm test      # Vitest
 ```
 
 Integration tests cover auth, the full trip lifecycle including async matching and the AI summary, declines, access rules and WebSocket pushes. GitHub Actions runs everything on every pull request and publishes Docker images to GitHub Container Registry on `main`.
+
+## Deployment (AWS)
+
+The whole stack runs on one **AWS EC2 t3.small** (2 vCPU, 2 GB RAM, Amazon Linux 2023, `us-east-2`) with Docker Compose, within AWS Free plan credits.
+
+```mermaid
+flowchart LR
+    U[Browser] -- "https / wss :443" --> C[Caddy<br/>Let's Encrypt TLS]
+    C -- "/ws" --> B[backend]
+    C -- everything else --> F[frontend]
+    F -- "/api" --> B
+    B --> PG[(Postgres + PostGIS)] & RD[(Redis)] & K{{Kafka}}
+    S[simulator] --> B
+    DD[duckdns updater] -. "every 5 min" .-> DNS[rideai-sujanuj.duckdns.org]
+```
+
+- **HTTPS:** [Caddy](deploy/Caddyfile) gets and renews a Let's Encrypt certificate, redirects HTTP to HTTPS, and routes WebSocket traffic to the backend on the same address.
+- **Stable URL:** the EC2 public IP changes on every stop/start; a small container points the DuckDNS name at the current IP.
+- **Only 80/443 are public.** Postgres, Redis, Kafka and the backend have no published ports; SSH is limited to one IP.
+- **Fits in 2 GB:** Kafka heap capped at 256 MB, JVM at 448 MB, Redis at 64 MB, plus a 2 GB swap file.
+- **Secrets** (DB password, `JWT_SECRET`, DuckDNS token, `ANTHROPIC_API_KEY`) live only in `~/rideai/.env` on the server. The compose file refuses to start if one is missing.
+
+| File | What it is |
+| --- | --- |
+| [`deploy/docker-compose.prod.yml`](deploy/docker-compose.prod.yml) | Production stack (copied to `~/rideai/docker-compose.yml` on the server) |
+| [`deploy/Caddyfile`](deploy/Caddyfile) | HTTPS and routing |
+| [`deploy/ec2-user-data.sh`](deploy/ec2-user-data.sh) | First-boot script: Docker, Docker Compose, swap |
+| [`deploy/rideai-deploy.service`](deploy/rideai-deploy.service) + [`.timer`](deploy/rideai-deploy.timer) | Pull-based deploy: every 2 minutes, pull newer images from GHCR and restart only what changed |
+
+**How updates ship (pull-based).** A merge to `main` makes CI test the code and push `backend` and `frontend` images to GHCR. The systemd timer on the server pulls them and runs `docker compose up -d`. No SSH keys or AWS credentials are stored in GitHub, and no extra ports are opened. Enable it on the server with:
+
+```bash
+sudo cp ~/rideai/rideai-deploy.service ~/rideai/rideai-deploy.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now rideai-deploy.timer
+journalctl -u rideai-deploy --since "1 hour ago"    # what it did
+```
+
+**Day to day** (from a machine with the AWS CLI configured):
+
+```bash
+aws ec2 start-instances --instance-ids <instance-id> --region us-east-2   # site is back in ~5 min
+aws ec2 stop-instances  --instance-ids <instance-id> --region us-east-2   # stop paying for compute
+ssh -i ~/.ssh/rideai-key.pem ec2-user@<public-ip> 'cd ~/rideai && docker compose ps'
+```
+
+Every AWS resource, its cost and how to delete it is logged in [AWS-NOTES.md](AWS-NOTES.md).
 
 ## Load test
 
@@ -165,6 +213,7 @@ backend/src/main/java/com/rideai/
 frontend/      Next.js: /login, /rider, /driver, /trips/[id], /status
 simulator/     fake drivers (Node, no dependencies)
 loadtest/      k6 script
+deploy/        AWS EC2: production compose, Caddyfile, first-boot script, deploy timer
 ```
 
 ## Troubleshooting
@@ -179,9 +228,10 @@ loadtest/      k6 script
 
 ## Resume bullets
 
-> **RideAI: Real-time ride-hailing platform with AI trip insights** · Next.js, Spring Boot, PostgreSQL/PostGIS, Redis, Kafka, WebSocket, Claude API, Docker, GitHub Actions
+> **RideAI: Real-time ride-hailing platform with AI trip insights** · Next.js, Spring Boot, PostgreSQL/PostGIS, Redis, Kafka, WebSocket, Claude API, Docker, GitHub Actions, AWS
 > - Built an event-driven ride-hailing backend in Spring Boot where trip events flow through Kafka to independent matching, trip-monitoring and AI consumers, with idempotent processing and dead-letter topics.
 > - Implemented nearest-driver matching with Redis GEO search, race-free acceptance via conditional updates, and live tracking over WebSocket (STOMP); load-tested with k6 at **~4,900 GPS updates/s with p95 34 ms latency and 0% errors** (100 concurrent drivers).
 > - Designed an AI Trip Assistant that computes trip metrics in Java and uses the Claude API with schema-enforced tool output, retries and a rule-based fallback to generate per-trip summaries and a follow-up chat.
+> - Deployed the 8-container stack to AWS EC2 with Docker Compose behind a Caddy reverse proxy with automatic HTTPS, exposing only ports 80/443 and tuning JVM and Kafka memory to run on a single 2 GB instance.
 > - Set up CI with GitHub Actions running unit and Testcontainers integration tests on every PR and publishing Docker images; added Sentry error monitoring across frontend and backend.
 
