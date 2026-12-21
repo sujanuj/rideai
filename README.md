@@ -77,7 +77,7 @@ To be the driver yourself, open a private window, create a driver account, click
 docker compose -f docker-compose.yml -f docker-compose.full.yml up --build
 ```
 
-**Demo data:** after the backend has started once (so the tables exist), `docker compose exec -T postgres psql -U rideai -d rideai -v ON_ERROR_STOP=1 < seed/seed-trips.sql` adds 500 trips over the last 30 days. Log in as `seed-rider-1@seed.rideai.test` / `seed-pass`. Safe to re-run.
+**Demo data:** after the backend has started once (so the tables exist), `docker compose exec -T postgres psql -U rideai -d rideai -v ON_ERROR_STOP=1 < seed/seed-trips.sql` adds 500 trips over the last 30 days. Log in as `seed-rider-1@seed.rideai.test` / `seed-pass`. Safe to re-run. For real NYC taxi trips instead of synthetic Tempe ones, use `seed/seed-nyc-trips.sql` (built by `seed/build_nyc_seed.py` from the free NYC TLC data); the trips then sit in New York, so pan the map there.
 
 Useful UIs: Kafka UI http://localhost:8081 · health http://localhost:8080/actuator/health · system status http://localhost:3000/status
 
